@@ -17,35 +17,11 @@ Executes the platform's AI provider calls durably, pays for each once, and retur
 
 ![Coverage graph](https://codecov.io/gh/a-novel/service-genai/graphs/sunburst.svg)
 
-## What it does
-
-A provider call can take minutes, costs real money, and must be paid for once. The caller decides what a call executes, and this service decides how it executes. The service never reads the requests it runs or the answers it returns.
-
-The caller holds no connection while the provider works. It submits the call, then polls for the result. The call outlives the caller's request, a restart of either side, and a deploy.
-
-Six rules shape the contract.
-
-**The caller builds the request.** A submission names its `purpose`, in the caller's own vocabulary, and a provider, `openai` today. Its payload is the provider's own request body, as raw JSON. The caller owns the model, the prompt, the output schema, the limits and the privacy fields such as `store`. The provider's connector writes only the fields the execution mode needs, and authenticates with the platform's only provider credential. Calls run in the Async mode: the provider runs the call on its side while the caller polls. A submission can also ask to `stream`. `GenerationStream` then forwards the provider's events as they come, for the first 5 minutes of the call, while polls and checks work on it as on any other.
-
-**A resend is a replay.** The service derives each generation's key from its owner, purpose, provider, `stream` flag, payload and `variant`. A caller that lost its connection or crashed sends the same request again and gets the same generation back, running or finished. The caller keeps no key of its own. Formatting and the order of top-level fields leave the key unchanged. Nested fields keep their order in the key, since a provider can read meaning into it, such as a schema's property order. A failed or cancelled generation is not served again: resending its request runs it from scratch. To ask for another result of a request that succeeded, send it with the next `variant`.
-
-**A crash re-attaches instead of paying again.** The submit records the generation with its start, then sends the call, holding the payload in memory: the service never stores it. It records the provider's identifier for the call the moment the provider accepts it, and every later check reads it back. After its insert, a run writes its row twice, for that identifier and for the settle, whatever the polls. No process holds a generation, so a restart or a deploy loses nothing. The next poll or sweep picks up the call already paid for. Every accepted call is followed until it settles, whether anyone polls it or not.
-
-**A failed call settles on its first outcome.** The service sends one call per generation and never sends it again. A failed generation carries a `failure_class`: `REJECTED` (the same request fails again), `PROVIDER_FAILED`, `NOT_STARTED` (nothing ran) or `OUTCOME_UNKNOWN` (the provider may still run it). The caller reads the class and decides whether to resend.
-
-**The provider's answer comes back as sent.** Each generation returns the answer its call reached, a cancelled call's included, as the provider's raw response. That response holds the output and the usage. A request the provider rejected comes back with the provider's error body. A generation that holds no finished response says why in the service's own words. The purge deletes a generation and its responses after `RETENTION`. A permanent Usage Record of every answered call stays: who it ran for, what ran, what it consumed and when, with no content.
-
-**The caller caps each user's usage.** A submit carries `caps` for its user on its purpose: how many generations may run at once, and token limits over rolling windows. The caller owns every limit: the service counts usage per user and purpose, refuses a submit past the caps, and adds no limit of its own: a submit without caps, or with empty caps, is not limited. A refusal answers `RESOURCE_EXHAUSTED`, naming the limit, with a `google.rpc.QuotaFailure` and, when the window frees usage at a known time, a `google.rpc.RetryInfo`. `UsageSummary` reports a user's generations in flight and the tokens used in the windows a caller names, so it can show the room left. An admitted call always finishes, even past its cap, and a resend of a running generation always attaches to it.
-
-The [purposes file](./internal/config/purposes.config.yaml) declares each purpose a caller may submit, and the service refuses any other. The file is built into the image, so every change to it is reviewed.
-
-Callers are other services, which reach the generation API over **gRPC** on the internal network. The server admits only the callers its service tokens allow, and refuses to start without a token issuer unless a local stack opts out.
-
 ## Deploying
 
-The service runs as published OCI images plus a PostgreSQL database. All state lives in Postgres, so the server scales to as many replicas as you need. Replicas coordinate through conditional writes on each generation row.
+The service runs as published OCI images plus a PostgreSQL database. All state lives in Postgres, so the server scales to as many replicas as you need.
 
-> **OpenTofu modules are the planned canonical deployment path.** Until they land, deploy the images with any container orchestrator. The composition below is the reference for which images to run, how they wire together, and the environment they expect.
+Deploy the images with any container orchestrator. The composition below shows which images to run, how they wire together, and the environment they expect.
 
 | Image                           | Role                                                                        |
 | ------------------------------- | --------------------------------------------------------------------------- |
@@ -134,9 +110,7 @@ volumes:
 
 ### The sweep
 
-Every poll of an unsettled generation checks it with the provider, so a poll made after the provider finished returns the settled generation. The caller bounds how often it polls. The `sweep` server checks the generations nobody polled. It captures a result before the provider discards it, stops a stuck call, and frees a user's concurrency slot. A check writes nothing until a call ends.
-
-Run it privately: its server answers only the `/ping` and `/healthcheck` probes. It sweeps every `SWEEP_INTERVAL` on its own, so run it where it keeps its CPU between requests, as on Kubernetes. One run leads at a time across every replica, holding a PostgreSQL advisory lock on a connection of its own; a replica that finds the lock taken skips its run. A run reads every unsettled generation once, batch after batch. The server checks as many generations at once as its connection pool has connections, less the one the lock holds, eight at most. On SIGTERM, a run starts no new check and waits for those it started, a minute at most. Give the process at least 75 seconds between SIGTERM and SIGKILL. From `DOWNTIME_START` on, the server starts no run.
+The `sweep` server checks the generations nobody polled, as [CONTRIBUTING](./CONTRIBUTING.md#the-sweep) explains. Run it privately: its server answers only the `/ping` and `/healthcheck` probes. It sweeps every `SWEEP_INTERVAL` on its own, so run it where it keeps its CPU between requests, as on Kubernetes. Any number of replicas is safe, since one run leads at a time. On SIGTERM, a run starts no new check and waits for those it started, a minute at most. Give the process at least 75 seconds between SIGTERM and SIGKILL. From `DOWNTIME_START` on, the server starts no run.
 
 ### Database image
 
