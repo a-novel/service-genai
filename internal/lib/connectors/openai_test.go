@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4/option"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
